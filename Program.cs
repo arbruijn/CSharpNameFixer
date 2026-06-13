@@ -172,9 +172,15 @@ static class IdentifierFixer
     {
         var source = ReadAllText(file, out var encoding);
         var tree = CSharpSyntaxTree.ParseText(source, _parseOptions, file);
+        var compilation = CSharpCompilation.Create(
+            "CSharpNameFixerAnalysis",
+            [tree],
+            GetMetadataReferences(),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var model = compilation.GetSemanticModel(tree, ignoreAccessibility: true);
         var root = tree.GetCompilationUnitRoot();
 
-        var collector = new IdentifierCollector();
+        var collector = new IdentifierCollector(model);
         collector.Visit(root);
 
         var map = collector.BuildMap(out var warnings);
@@ -183,10 +189,23 @@ static class IdentifierFixer
             return new FixResult(source, encoding, Changed: false, warnings);
         }
 
-        var rewritten = (CompilationUnitSyntax)new IdentifierRewriter(map).Visit(root)!;
+        var rewritten = (CompilationUnitSyntax)new IdentifierRewriter(model, map).Visit(root)!;
         var text = rewritten.ToFullString();
 
         return new FixResult(text, encoding, text != source, warnings);
+    }
+
+    private static IEnumerable<MetadataReference> GetMetadataReferences()
+    {
+        var paths = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(static assembly => !assembly.IsDynamic && !string.IsNullOrWhiteSpace(assembly.Location))
+            .Select(static assembly => assembly.Location)
+            .Distinct(StringComparer.Ordinal);
+
+        foreach (var path in paths)
+        {
+            yield return MetadataReference.CreateFromFile(path);
+        }
     }
 
     private static string ReadAllText(string file, out Encoding encoding)
@@ -200,53 +219,70 @@ static class IdentifierFixer
 
 sealed record FixResult(string Text, Encoding Encoding, bool Changed, IReadOnlyList<string> Warnings);
 
-sealed class IdentifierCollector : CSharpSyntaxWalker
+sealed class IdentifierCollector(SemanticModel model) : CSharpSyntaxWalker
 {
-    private readonly Dictionary<string, HashSet<string>> _candidates = new(StringComparer.Ordinal);
+    private readonly Dictionary<ISymbol, RenameCandidate> _candidates = new(SymbolEqualityComparer.Default);
 
-    public IReadOnlyDictionary<string, string> BuildMap(out IReadOnlyList<string> warnings)
+    public IReadOnlyDictionary<ISymbol, string> BuildMap(out IReadOnlyList<string> warnings)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new Dictionary<ISymbol, string>(SymbolEqualityComparer.Default);
         var warningList = new List<string>();
-        var declaredNames = _candidates.Keys.ToHashSet(StringComparer.Ordinal);
 
-        foreach (var (original, targets) in _candidates.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+        foreach (var candidate in _candidates.Values
+                     .OrderBy(static candidate => candidate.OriginalName, StringComparer.Ordinal))
         {
-            targets.Remove(original);
-            if (targets.Count == 0)
+            if (candidate.TargetName == candidate.OriginalName)
             {
                 continue;
             }
 
-            if (targets.Count > 1)
-            {
-                warningList.Add($"skipping '{original}' because it has conflicting target names: {string.Join(", ", targets.Order(StringComparer.Ordinal))}");
-                continue;
-            }
+            result[candidate.Symbol] = candidate.TargetName;
+        }
 
-            result[original] = targets.Single();
+        foreach (var group in result.Keys.Select(symbol => _candidates[symbol])
+                     .GroupBy(static candidate => new ScopeName(candidate.ContainingSymbol, candidate.TargetName), ScopeNameComparer.Instance)
+                     .Where(static group => group.Count() > 1)
+                     .ToArray())
+        {
+            warningList.Add($"skipping target '{group.Key.Name}' in scope '{DescribeScope(group.Key.Symbol)}' because multiple identifiers would rename to it: {string.Join(", ", group.Select(static candidate => candidate.OriginalName).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))}");
+            foreach (var candidate in group)
+            {
+                result.Remove(candidate.Symbol);
+            }
+        }
+
+        foreach (var group in _candidates.Values
+                     .GroupBy(static candidate => candidate.ContainingSymbol, SymbolEqualityComparer.Default))
+        {
+            var namesInScope = group.ToLookup(static candidate => candidate.OriginalName, StringComparer.Ordinal);
+            foreach (var candidate in group)
+            {
+                if (candidate.TargetName == candidate.OriginalName ||
+                    !namesInScope.Contains(candidate.TargetName))
+                {
+                    continue;
+                }
+
+                warningList.Add($"skipping '{candidate.OriginalName}' because target '{candidate.TargetName}' already exists in scope '{DescribeScope(candidate.ContainingSymbol)}'");
+                result.Remove(candidate.Symbol);
+            }
         }
 
         foreach (var group in result.GroupBy(static pair => pair.Value, StringComparer.Ordinal)
                      .Where(static group => group.Count() > 1)
                      .ToArray())
         {
-            warningList.Add($"skipping target '{group.Key}' because multiple identifiers would rename to it: {string.Join(", ", group.Select(static pair => pair.Key).Order(StringComparer.Ordinal))}");
-            foreach (var (original, _) in group)
-            {
-                result.Remove(original);
-            }
-        }
-
-        foreach (var (original, target) in result.ToArray())
-        {
-            if (!declaredNames.Contains(target))
+            var candidates = group.Select(pair => _candidates[pair.Key]).ToArray();
+            if (candidates.Select(static candidate => candidate.ContainingSymbol).Distinct(SymbolEqualityComparer.Default).Count() > 1)
             {
                 continue;
             }
 
-            warningList.Add($"skipping '{original}' because target '{target}' already exists in the file");
-            result.Remove(original);
+            warningList.Add($"skipping target '{group.Key}' because multiple identifiers would rename to it: {string.Join(", ", candidates.Select(static candidate => candidate.OriginalName).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))}");
+            foreach (var candidate in candidates)
+            {
+                result.Remove(candidate.Symbol);
+            }
         }
 
         warnings = warningList;
@@ -416,32 +452,118 @@ sealed class IdentifierCollector : CSharpSyntaxWalker
             return;
         }
 
-        if (!_candidates.TryGetValue(original, out var targets))
+        var symbol = GetDeclaredSymbol(token);
+        if (symbol is null)
         {
-            targets = new HashSet<string>(StringComparer.Ordinal);
-            _candidates[original] = targets;
+            return;
         }
 
-        targets.Add(target);
+        if (_candidates.TryGetValue(symbol, out var existing) &&
+            existing.TargetName != target)
+        {
+            return;
+        }
+
+        _candidates[symbol] = new RenameCandidate(symbol, original, target, GetContainingScope(symbol));
+    }
+
+    private ISymbol? GetDeclaredSymbol(SyntaxToken token) =>
+        token.Parent switch
+        {
+            ClassDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            StructDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            RecordDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            InterfaceDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EnumDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            DelegateDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            MethodDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            PropertyDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EventDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EnumMemberDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            VariableDeclaratorSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            ParameterSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            TypeParameterSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            SingleVariableDesignationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            ForEachStatementSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            CatchDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            _ => null
+        };
+
+    private static ISymbol? GetContainingScope(ISymbol symbol) =>
+        symbol.Kind is SymbolKind.Local or SymbolKind.Parameter or SymbolKind.TypeParameter
+            ? symbol.ContainingSymbol
+            : symbol.ContainingType ?? symbol.ContainingSymbol;
+
+    private static string DescribeScope(ISymbol? symbol) =>
+        symbol?.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat) ?? "<global>";
+
+    private sealed record RenameCandidate(ISymbol Symbol, string OriginalName, string TargetName, ISymbol? ContainingSymbol);
+
+    private sealed record ScopeName(ISymbol? Symbol, string Name);
+
+    private sealed class ScopeNameComparer : IEqualityComparer<ScopeName>
+    {
+        public static readonly ScopeNameComparer Instance = new();
+
+        public bool Equals(ScopeName? x, ScopeName? y) =>
+            x is not null &&
+            y is not null &&
+            SymbolEqualityComparer.Default.Equals(x.Symbol, y.Symbol) &&
+            StringComparer.Ordinal.Equals(x.Name, y.Name);
+
+        public int GetHashCode(ScopeName obj) =>
+            HashCode.Combine(obj.Symbol is null ? 0 : SymbolEqualityComparer.Default.GetHashCode(obj.Symbol), StringComparer.Ordinal.GetHashCode(obj.Name));
     }
 }
 
-sealed class IdentifierRewriter(IReadOnlyDictionary<string, string> map) : CSharpSyntaxRewriter
+sealed class IdentifierRewriter(SemanticModel model, IReadOnlyDictionary<ISymbol, string> map) : CSharpSyntaxRewriter
 {
     public override SyntaxToken VisitToken(SyntaxToken token)
     {
         if (!token.IsKind(SyntaxKind.IdentifierToken) ||
-            IsInUsingDirective(token) ||
-            !map.TryGetValue(token.ValueText, out var target))
+            IsInUsingDirective(token))
         {
             return base.VisitToken(token);
         }
 
-        return SyntaxFactory.Identifier(token.LeadingTrivia, target, token.TrailingTrivia);
+        var symbol = GetDeclaredSymbol(token) ?? GetReferencedSymbol(token);
+        return symbol is not null && map.TryGetValue(symbol, out var target)
+            ? SyntaxFactory.Identifier(token.LeadingTrivia, target, token.TrailingTrivia)
+            : base.VisitToken(token);
     }
 
     private static bool IsInUsingDirective(SyntaxToken token) =>
         token.Parent?.AncestorsAndSelf().OfType<UsingDirectiveSyntax>().Any() == true;
+
+    private ISymbol? GetDeclaredSymbol(SyntaxToken token) =>
+        token.Parent switch
+        {
+            ClassDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            StructDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            RecordDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            InterfaceDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EnumDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            DelegateDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            MethodDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            PropertyDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EventDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            EnumMemberDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            VariableDeclaratorSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            ParameterSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            TypeParameterSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            SingleVariableDesignationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            ForEachStatementSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            CatchDeclarationSyntax node when node.Identifier == token => model.GetDeclaredSymbol(node),
+            _ => null
+        };
+
+    private ISymbol? GetReferencedSymbol(SyntaxToken token) =>
+        token.Parent switch
+        {
+            IdentifierNameSyntax node when node.Identifier == token => model.GetSymbolInfo(node).Symbol,
+            GenericNameSyntax node when node.Identifier == token => model.GetSymbolInfo(node).Symbol,
+            _ => null
+        };
 }
 
 static partial class IdentifierCase
