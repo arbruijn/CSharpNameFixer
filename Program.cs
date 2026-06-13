@@ -142,7 +142,7 @@ sealed record CliOptions(IReadOnlyList<string> Paths, bool Check, bool DryRun, b
     public static void PrintUsage()
     {
         Console.Error.WriteLine("""
-        Usage: NameFixer [--check] [--dry-run] [--verbose] <file-or-directory>...
+        Usage: CSharpNameFixer [--check] [--dry-run] [--verbose] <file-or-directory>...
 
         Rewrites C# identifiers to conventional casing using Roslyn syntax parsing.
         Assumes every renamed identifier is only used within the same file.
